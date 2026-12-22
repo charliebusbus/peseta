@@ -7,7 +7,7 @@ import path from 'node:path';
 // El tope es el punto en que Claude Code resume la sesión solo (ajuste autoCompactWindow)
 let TOPE = 0;
 try {
-  TOPE = Number(JSON.parse(fs.readFileSync(path.join(os.homedir(), '.claude', 'settings.json'), 'utf8')).autoCompactWindow) || 0;
+  TOPE = Number(JSON.parse(fs.readFileSync(path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'settings.json'), 'utf8')).autoCompactWindow) || 0;
 } catch {}
 const CON_TOPE = TOPE > 0;
 if (!CON_TOPE) TOPE = 400000; // sin tope puesto, se avisa como si estuviera en 400 k
