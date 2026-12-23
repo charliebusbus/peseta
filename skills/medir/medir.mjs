@@ -5,23 +5,51 @@ import path from 'node:path';
 import readline from 'node:readline';
 import os from 'node:os';
 
-const ROOT = path.join(os.homedir(), '.claude', 'projects');
+const ROOT = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects');
 const DAYS = Number(process.argv[2] || 30);
+if (!Number.isInteger(DAYS) || DAYS < 1 || DAYS > 3650) { console.error('Los días tienen que ser un número entero, por ejemplo 7 o 30.'); process.exit(1); }
 const since = Date.now() - DAYS * 864e5;
 
-// $ por millón de tokens (precio de API, usado solo como peso relativo)
+// $ por millón de tokens (precio de API, usado solo como peso relativo).
+// Comprobado el 22-12-2026 en https://platform.claude.com/docs/en/about-claude/pricing
+// i entrada, o salida, r caché leída. La caché escrita va aparte: 1,25 × i la de 5 min y 2 × i la de 1 h.
 const PRICES = [
-  [/fable-5-2|mythos-5-2/, { n: 'Fable 5.2', i: 8, o: 40, r: 0.2 }],
-  [/fable|mythos/, { n: 'Fable 5/5.1', i: 10, o: 50, r: 1 }],
+  [/(fable|mythos)-5-2/, { n: 'Fable 5.2', i: 8, o: 40, r: 0.2 }],
+  [/(fable|mythos)-5-1/, { n: 'Fable 5.1', i: 10, o: 50, r: 0.25 }],
+  [/(fable|mythos)-5(?!-\d(?!\d))/, { n: 'Fable 5', i: 10, o: 50, r: 1 }],
+  [/opus-5-6/, { n: 'Opus 5.6', i: 4, o: 20, r: 0.2 }],
   [/opus-5-5/, { n: 'Opus 5.5', i: 4, o: 20, r: 0.2 }],
-  [/opus/, { n: 'Opus anterior', i: 5, o: 25, r: 0.5 }],
+  [/opus-5(?!-\d(?!\d))|opus-4-[5-8]/, { n: 'Opus 4.5 a 5', i: 5, o: 25, r: 0.5 }],
+  [/opus-4/, { n: 'Opus 4 y 4.1', i: 15, o: 75, r: 1.5 }],
+  [/sonnet-5-6/, { n: 'Sonnet 5.6', i: 2, o: 10, r: 0.1 }],
   [/sonnet-5-5/, { n: 'Sonnet 5.5', i: 2, o: 10, r: 0.1 }],
-  [/sonnet-5/, { n: 'Sonnet 5', i: 2, o: 10, r: 0.2 }],
-  [/sonnet/, { n: 'Sonnet anterior', i: 3, o: 15, r: 0.3 }],
-  [/haiku-5-5/, { n: 'Haiku 5.5', i: 0.1, o: 0.5, r: 0.01 }],
-  [/haiku/, { n: 'Haiku anterior', i: 1, o: 5, r: 0.1 }],
+  [/sonnet-5(?!-\d(?!\d))/, { n: 'Sonnet 5', i: 2, o: 10, r: 0.2 }],
+  [/sonnet-4/, { n: 'Sonnet 4 a 4.6', i: 3, o: 15, r: 0.3 }],
+  [/haiku-5-5/, { n: 'Haiku 5.5', i: 0.1, o: 0.5, r: 0.01, largo: { i: 0.5, o: 2.5, r: 0.05 } }], // más caro si la llamada pasa de 100 k
+  [/haiku-4-5/, { n: 'Haiku 4.5', i: 1, o: 5, r: 0.1 }],
 ];
-const priceOf = (m) => (PRICES.find(([re]) => re.test(m)) || [0, { n: m, i: 4, o: 20, r: 0.2 }])[1];
+// Un modelo que no esté en la tabla se cuenta como el más reciente de su familia, y se avisa
+const sinPrecio = new Set();
+const priceOf = (m, ctx = 0) => {
+  let p = PRICES.find(([re]) => re.test(m))?.[1];
+  if (!p) {
+    sinPrecio.add(m);
+    const fam = ['fable', 'opus', 'sonnet', 'haiku'].find((f) => m.includes(f)) || (m.includes('mythos') ? 'fable' : 'opus');
+    p = { ...PRICES.find(([re]) => re.source.includes(fam))[1], n: m };
+  }
+  return p.largo && ctx > 1e5 ? { ...p, ...p.largo } : p;
+};
+
+// ¿Cambiaría este subagente con el ajuste de Peseta? No, si la llamada que lo lanzó ya pedía un modelo
+// o si es de los que lo traen fijado. Si no hay ficha, o es un agente propio
+// con su modelo, aquí no se sabe y se cuenta que sí: por eso el ahorro se da como máximo.
+const FIJOS = /^(peseta:.+|Explore|Plan|fork|web-fetch|claude-code-guide|statusline-setup)$/;
+const cambiable = (file) => {
+  try {
+    const m = JSON.parse(fs.readFileSync(file.replace(/\.jsonl$/, '.meta.json'), 'utf8'));
+    return !m.launchedOnNamedModel && !FIJOS.test(m.agentType);
+  } catch { return true; }
+};
 
 function* walk(dir) {
   let ents = [];
@@ -39,8 +67,9 @@ for (const file of walk(ROOT)) {
   let st; try { st = fs.statSync(file); } catch { continue; }
   if (st.mtimeMs < since) continue;
   files++;
-  const proj = path.relative(ROOT, file).split(path.sep)[0];
-  const sideByPath = /subagents|[\\/]agent-/.test(file);
+  const [proj, ...resto] = path.relative(ROOT, file).split(path.sep);
+  const sideByPath = resto.includes('subagents') || resto.at(-1)?.startsWith('agent-');
+  const mueve = cambiable(file);
   const rl = readline.createInterface({ input: fs.createReadStream(file, 'utf8'), crlfDelay: Infinity });
   for await (const line of rl) {
     if (!line.includes('"usage":{') || !line.includes('"type":"assistant"')) continue;
@@ -52,7 +81,7 @@ for (const file of walk(ROOT)) {
     const cw = u.cache_creation_input_tokens || 0;
     const cw1 = u.cache_creation?.ephemeral_1h_input_tokens || 0;
     const r = {
-      t, model, side: !!o.isSidechain || sideByPath, sid: o.sessionId || file, proj,
+      t, model, side: !!o.isSidechain || sideByPath, mueve, sid: o.sessionId || file, proj,
       in: u.input_tokens || 0, cw5: Math.max(0, cw - cw1), cw1, cr: u.cache_read_input_tokens || 0,
       out: u.output_tokens || 0,
     };
@@ -63,16 +92,24 @@ for (const file of walk(ROOT)) {
 
 const all = [...recs.values()].filter((r) => r.t >= since);
 for (const r of all) {
-  const p = priceOf(r.model);
+  r.ctx = r.in + r.cw5 + r.cw1 + r.cr;
+  const p = priceOf(r.model, r.ctx);
   r.fam = p.n;
   r.cIn = (r.in * p.i) / 1e6;
   r.cW = ((r.cw5 * 1.25 + r.cw1 * 2) * p.i) / 1e6;
   r.cR = (r.cr * p.r) / 1e6;
   r.cOut = (r.out * p.o) / 1e6;
   r.c = r.cIn + r.cW + r.cR + r.cOut;
-  r.ctx = r.in + r.cw5 + r.cw1 + r.cr;
 }
 const sum = (a, f) => a.reduce((s, x) => s + f(x), 0);
+// Subagentes en Opus o Fable: cuánto pesan, y cuánto se ahorraría como mucho con el ajuste en Sonnet.
+// Supone que Sonnet haría el mismo trabajo con los mismos tokens, y solo cuenta los que el ajuste cambia.
+const ahorroSonnet = (rows) => {
+  const S = priceOf('claude-sonnet-5-6');
+  const caros = rows.filter((r) => r.side && /opus|fable|mythos/.test(r.model));
+  const enSonnet = (r) => ((r.in + r.cw5 * 1.25 + r.cw1 * 2) * S.i + r.cr * S.r + r.out * S.o) / 1e6;
+  return { peso: sum(caros, (r) => r.c), ahorro: sum(caros.filter((r) => r.mueve), (r) => Math.max(0, r.c - enSonnet(r))) };
+};
 const pct = (x, tot) => (tot ? ((100 * x) / tot).toFixed(1).padStart(5) + ' %' : '   -  ');
 const fmt = (n) => (n >= 1e9 ? (n / 1e9).toFixed(2) + ' mil M' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' M' : n >= 1e3 ? (n / 1e3).toFixed(0) + ' k' : String(n));
 const group = (a, k) => { const m = new Map(); for (const x of a) { const key = k(x); (m.get(key) || m.set(key, []).get(key)).push(x); } return m; };
@@ -120,6 +157,7 @@ function report(rows, title) {
 }
 
 console.log(`Archivos leídos: ${files}`);
+if (sinPrecio.size) console.log(`Ojo: sin precio en la tabla, contados como el más reciente de su familia: ${[...sinPrecio].join(', ')}`);
 report(all, `ÚLTIMOS ${DAYS} DÍAS`);
 report(all.filter((r) => r.t >= Date.now() - 7 * 864e5), 'ÚLTIMOS 7 DÍAS');
 console.log('\n-- Peso por semana --');
@@ -130,11 +168,11 @@ for (const [k, v] of [...wk].sort()) console.log(`semana del ${k}: ${sum(v, (r) 
 {
   const T = sum(all, (r) => r.c), main = all.filter((r) => !r.side), CAP = 2e5;
   const gordas = main.filter((r) => r.ctx > CAP);
-  const subCaros = sum(all.filter((r) => r.side && /Opus|Fable/.test(r.fam)), (r) => r.c);
+  const sub = ahorroSonnet(all);
   console.log(`\n===== DIAGNÓSTICO (${DAYS} días) =====`);
   console.log(`Contexto (releer + guardar): ${pct(sum(all, (r) => r.cR + r.cW), T)} | salida: ${pct(sum(all, (r) => r.cOut), T)}`);
   console.log(`Llamadas de la sesión principal con más de 200 k de contexto: ${pct(sum(gordas, (r) => r.c), T)} del peso`);
-  console.log(`Subagentes en Opus o Fable: ${pct(subCaros, T)} del peso; en Sonnet, aprox. ${pct(subCaros / 2, T)} menos`);
+  console.log(`Subagentes en Opus o Fable: ${pct(sub.peso, T)} del peso; con el ajuste en Sonnet, como mucho ${pct(sub.ahorro, T)} menos`);
 }
 
 // Ajuste: simula el tope de contexto con los datos de este usuario y recomienda el suyo.
@@ -152,13 +190,15 @@ for (const [k, v] of [...wk].sort()) console.log(`semana del ${k}: ${sum(v, (r) 
   const coste = (CAP) => {
     let c = 0, n = 0, calls = 0;
     for (const v of ses) {
-      const p = priceOf(v[0].model), r = p.r / 1e6, W = (p.i * 2) / 1e6, O = p.o / 1e6;
+      const precio = (ctx) => { const p = priceOf(v[0].model, ctx); return { r: p.r / 1e6, W: (p.i * 2) / 1e6, O: p.o / 1e6 }; };
+      const tras = precio(TRAS);
       let s = CAP === Infinity || v[0].ctx <= CAP ? v[0].ctx : TRAS;
       for (let k = 0; k < v.length; k++) {
         const frio = k > 0 && v[k].t - v[k - 1].t > HORA;
         if (CAP === Infinity) s = v[k].ctx;
         else if (k > 0) { const x = v[k].ctx - v[k - 1].ctx; if (x > 0) s += Math.min(x, 1e5); else s = Math.min(s, v[k].ctx); }
-        if (s > CAP) { c += s * (frio ? W : r) + RESUMEN * O + (TRAS - COMUN) * W; s = TRAS; n++; c += s * r; }
+        const { r, W, O } = precio(s);
+        if (s > CAP) { c += s * (frio ? W : r) + RESUMEN * O + (TRAS - COMUN) * tras.W; s = TRAS; n++; c += s * tras.r; }
         else c += s * (frio ? W : r);
         calls++;
       }
@@ -174,16 +214,18 @@ for (const [k, v] of [...wk].sort()) console.log(`semana del ${k}: ${sum(v, (r) 
   for (const x of filas) console.log(`Tope ${fmt(x.CAP).padStart(5)}: ahorro ${x.ahorro.toFixed(1).padStart(5)} % del total | se resume cada ${x.n ? Math.round(x.calls / x.n) : '-'} llamadas`);
   const mejor = Math.max(0, ...filas.map((x) => x.ahorro));
   const elegido = mejor >= 3 ? filas.filter((x) => x.ahorro >= mejor - 1.5).at(-1) : null;
-  const subCaros = T ? (100 * sum(all.filter((r) => r.side && /Opus|Fable/.test(r.fam)), (r) => r.c)) / T : 0;
+  const sub = ahorroSonnet(all);
+  const ahorroSub = T ? +((100 * sub.ahorro) / T).toFixed(1) : 0;
   const rec = {
     tope: elegido ? elegido.CAP : null,
     ahorroTope: elegido ? +elegido.ahorro.toFixed(1) : 0,
-    subagentes: subCaros >= 5 ? 'sonnet' : null,
-    ahorroSubagentes: subCaros >= 5 ? +(subCaros / 2).toFixed(1) : 0,
+    subagentes: ahorroSub >= 2.5 ? 'sonnet' : null,
+    ahorroSubagentes: ahorroSub >= 2.5 ? ahorroSub : 0,
     pocosDatos: main.length < 300,
   };
   console.log(elegido ? `Tope recomendado: ${fmt(elegido.CAP)} (el mayor que queda a menos de 1,5 puntos del mejor, para interrumpir menos)` : 'Tope: no compensa ponerlo; las sesiones ya son ligeras');
-  console.log(rec.subagentes ? `Subagentes: en Sonnet ahorrarían aprox. ${rec.ahorroSubagentes} % (hoy pesan ${subCaros.toFixed(1)} % en Opus o Fable)` : 'Subagentes: no hace falta cambiarlos');
+  console.log(rec.subagentes ? `Subagentes: en Sonnet ahorrarían como mucho un ${rec.ahorroSubagentes} % (hoy pesan ${pct(sub.peso, T).trim()} en Opus o Fable)` : 'Subagentes: no hace falta cambiarlos');
+  if (rec.subagentes) console.log('Qué supone esa cifra: que Sonnet haría lo mismo con los mismos tokens, y que solo cambian los subagentes a los que nadie les ha fijado modelo.');
   if (rec.pocosDatos) console.log('Pocos datos: con menos de 300 llamadas la recomendación vale poco.');
   console.log('RECOMENDACION ' + JSON.stringify(rec));
 }

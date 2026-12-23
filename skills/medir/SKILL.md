@@ -1,8 +1,11 @@
 ---
 name: medir
 description: Mide a dónde se van los tokens de Claude Code leyendo las sesiones guardadas en este ordenador.
+argument-hint: "[días]"
 ---
-Ejecuta `node "${CLAUDE_SKILL_DIR}/medir.mjs" $ARGUMENTS`. Sin argumento mide los últimos 30 días; un número cambia los días. Solo lee archivos locales y no envía nada. Puede tardar un par de minutos.
+Lo que ha pedido el usuario: «$ARGUMENTS».
+
+Saca de ahí cuántos días medir, como número entero («la última semana» son 7). Si está vacío o no habla de días, son 30. Ejecuta `node "${CLAUDE_SKILL_DIR}/medir.mjs" <días>` poniendo solo ese número: nunca pegues el texto del usuario en el comando. El programa solo lee archivos de este ordenador y no se conecta a internet. Puede tardar un par de minutos.
 
 Después cuenta al usuario, en lenguaje llano y sin copiar la tabla entera:
 
