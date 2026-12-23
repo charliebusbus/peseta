@@ -58,11 +58,21 @@ Si ya la desinstalaste, abre `settings.json` (está en la carpeta `.claude` de t
 
 Los agentes y los avisos funcionan solos.
 
+## Si el tope no hace efecto
+
+En Claude Code hay otros dos sitios donde poner el tope, y los dos mandan sobre el de Peseta:
+
+- **El que guardas con `/autocompact`.** Vale solo para el modelo con el que lo escribiste. `/autocompact auto` no lo borra: deja puesto «automático», que también manda sobre el de Peseta. Para que ese modelo use el mismo tope, escribe `/autocompact` y la cifra, por ejemplo `/autocompact 300k`.
+- **La variable `CLAUDE_CODE_AUTO_COMPACT_WINDOW`.** Vale para todos los modelos.
+
+Al aplicar el tope, Peseta te avisa si tienes alguno de los dos, y no los cambia. Lo que no mira son los ajustes propios de un proyecto ni los que ponga tu empresa.
+
 ## Lo que no está probado
 
 - No hay evaluación de calidad: no puedo afirmar que el resultado sea igual de bueno con los subagentes en modelos más baratos.
 - Los porcentajes usan los precios de la API como peso. Anthropic no publica cuánto cuenta cada modelo en el límite de una suscripción.
 - La simulación supone lo que cuesta cada resumen de sesión y no cuenta lo que haya que releer después.
+- Si ya tienes un tope puesto, tus sesiones se resumen al llegar a él y no queda rastro de lo que gastarían sin él. Por eso Peseta te dice que ya lo tienes y solo prueba topes más bajos; no puede calcular cuánto te está ahorrando.
 - El ahorro de los subagentes es un máximo: supone que Sonnet haría el mismo trabajo con los mismos tokens. Descarta los que ya tenían un modelo fijado, porque el ajuste no les afecta, pero no siempre puede saberlo: si creaste agentes propios con su modelo, los cuenta.
 
 ## Privacidad
