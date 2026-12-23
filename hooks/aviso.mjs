@@ -3,17 +3,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { leerAjustes, topes, topeDe } from '../lib/topes.mjs';
 
-// El tope es el punto en que Claude Code resume la sesión solo (ajuste autoCompactWindow)
-let TOPE = 0;
-try {
-  TOPE = Number(JSON.parse(fs.readFileSync(path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'settings.json'), 'utf8')).autoCompactWindow) || 0;
-} catch {}
-const CON_TOPE = TOPE > 0;
-if (!CON_TOPE) TOPE = 400000; // sin tope puesto, se avisa como si estuviera en 400 k
-const AVISO = Number(process.env.PESETA_AVISO_TOKENS) || Math.round(TOPE * 0.75); // aviso de peso
-const PASO = 100000; // se repite cada +100 k si la sesión sigue creciendo
-const VIGILAR = Math.round(TOPE * 0.5); // desde aquí se vigila el cambio de tarea y la vuelta en frío
+const PASO = 100000; // el aviso se repite cada +100 k si la sesión sigue creciendo
 const FRIO_MIN = 60; // minutos parada: la caché de la conversación ya ha caducado
 
 let raw = '';
@@ -42,6 +34,7 @@ function ultima(bytes) {
       return {
         ctx: (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0),
         t: Date.parse(o.timestamp),
+        modelo: o.message.model,
       };
     } catch {}
   }
@@ -49,6 +42,13 @@ function ultima(bytes) {
 }
 const last = ultima(2e6) || ultima(4e7);
 if (!last) process.exit(0);
+
+// El tope es el punto en que Claude Code resume la sesión solo. Puede ser distinto en cada modelo
+const puesto = topeDe(topes(leerAjustes()), last.modelo);
+const CON_TOPE = puesto !== null;
+const TOPE = puesto ?? 400000; // sin tope puesto, se avisa como si estuviera en 400 k
+const AVISO = Number(process.env.PESETA_AVISO_TOKENS) || Math.round(TOPE * 0.75); // aviso de peso
+const VIGILAR = Math.round(TOPE * 0.5); // desde aquí se vigila el cambio de tarea y la vuelta en frío
 
 // Qué se avisó ya en esta sesión, para no repetir
 const dir = path.join(os.tmpdir(), 'peseta');

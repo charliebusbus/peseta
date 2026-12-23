@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { VARIABLE, enK, topes } from '../../lib/topes.mjs';
 
 const carpeta = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
 const p = process.env.PESETA_SETTINGS || path.join(carpeta, 'settings.json');
@@ -74,4 +75,23 @@ if (quitar) {
 console.log(`Ajustes en ${p}`);
 console.log(`  ${decir(TOPE, valor(s, TOPE))}`);
 console.log(`  ${decir(SUB, valor(s, SUB))}`);
+// Otros topes que mandan sobre el general. Son de la persona: se avisa y no se tocan
+{
+  const { variable, modelos, general } = topes(s);
+  const lineas = [];
+  if (variable !== null && variable !== general) {
+    lineas.push(`La variable ${VARIABLE} vale ${enK(variable)} y manda en todos los modelos.`);
+    if (general !== null) lineas.push(`  Para que valga el de ${enK(general)} hay que quitarla de donde esté puesta: ${s.env?.[VARIABLE] !== undefined ? `el apartado "env" de ${p}` : 'la terminal, el sistema o los ajustes del proyecto'}.`);
+  }
+  // Si la variable ya vale lo mismo que el general, lo guardado por modelo no llega a contar
+  for (const [m, v] of variable !== null && variable === general ? [] : modelos) {
+    if (v === general || (v === 'auto' && general === null)) continue;
+    lineas.push(`Con ${m} ${v === 'auto' ? 'está guardado «auto», y el tope lo elige Claude Code' : `el tope es ${enK(v)}, guardado con /autocompact`}.`);
+    if (general !== null) lineas.push(`  Para que use también ${enK(general)}, abre una sesión con ese modelo y escribe: /autocompact ${enK(general)}`);
+  }
+  if (lineas.length) {
+    console.log(general !== null ? `OJO: el tope de ${enK(general)} no vale en todas partes, porque hay otro que manda sobre él. No lo he cambiado:` : 'OJO: sigue habiendo un tope que no puso Peseta. No lo he cambiado:');
+    for (const l of lineas) console.log(`  ${l}`);
+  }
+}
 console.log('Valen para las sesiones que se abran a partir de ahora.');

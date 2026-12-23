@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import os from 'node:os';
+import { leerAjustes, topes, topeDe } from '../../lib/topes.mjs';
 
 const ROOT = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects');
 const DAYS = Number(process.argv[2] || 30);
@@ -62,6 +63,7 @@ function* walk(dir) {
 }
 
 const recs = new Map();
+const resumenes = new Map(); // cuándo se ha resumido sola cada sesión: Claude Code deja una marca
 let files = 0;
 for (const file of walk(ROOT)) {
   let st; try { st = fs.statSync(file); } catch { continue; }
@@ -72,6 +74,10 @@ for (const file of walk(ROOT)) {
   const mueve = cambiable(file);
   const rl = readline.createInterface({ input: fs.createReadStream(file, 'utf8'), crlfDelay: Infinity });
   for await (const line of rl) {
+    if (!sideByPath && line.includes('"compact_boundary"')) {
+      let o; try { o = JSON.parse(line); } catch { continue; }
+      if (o.subtype === 'compact_boundary' && o.compactMetadata?.trigger !== 'manual') (resumenes.get(o.sessionId) || resumenes.set(o.sessionId, new Set()).get(o.sessionId)).add(Date.parse(o.timestamp));
+    }
     if (!line.includes('"usage":{') || !line.includes('"type":"assistant"')) continue;
     let o; try { o = JSON.parse(line); } catch { continue; }
     const u = o?.message?.usage; const model = o?.message?.model;
@@ -177,6 +183,8 @@ for (const [k, v] of [...wk].sort()) console.log(`semana del ${k}: ${sum(v, (r) 
 
 // Ajuste: simula el tope de contexto con los datos de este usuario y recomienda el suyo.
 // Repite las mismas llamadas con el contexto limitado y cobra cada resumen que haría falta.
+// Si ya hay un tope puesto, compara contra él y solo prueba topes menores: las sesiones se resumen ahí,
+// así que estos datos no enseñan lo que habrían gastado con uno mayor o sin ninguno.
 {
   const T = sum(all, (r) => r.c);
   const main = all.filter((r) => !r.side);
@@ -185,18 +193,33 @@ for (const [k, v] of [...wk].sort()) console.log(`semana del ${k}: ${sum(v, (r) 
   const ini = ses.map((v) => v[0]).filter((r) => r.ctx < 13e4);
   const BASE = med(ini.map((r) => r.ctx)) || 60000; // con cuánto arranca una sesión
   const COMUN = med(ini.map((r) => r.cr)) || BASE / 2; // parte que ya está en caché al arrancar
-  const TRAS = BASE + 25000; // tamaño de la sesión después de un resumen
+  const puestos = topes(leerAjustes());
+  const actual = (modelo) => topeDe(puestos, modelo) ?? Infinity;
+  const enUso = ses.length ? ses.map((v) => actual(v[0].model)) : [actual('')];
+  const yaHayTope = enUso.some(Number.isFinite), techo = enUso.reduce((a, b) => Math.max(a, b));
+  // Llamadas que vienen justo después de un resumen que hizo el tope actual
+  const resumida = new Set();
+  for (const v of ses) {
+    const suyo = actual(v[0].model), marcas = [...(resumenes.get(v[0].sid) || [])];
+    if (Number.isFinite(suyo)) for (const t of marcas) { const k = v.findIndex((r) => r.t > t); if (k > 0 && v[k - 1].ctx <= suyo && v[k].ctx < v[k - 1].ctx) resumida.add(v[k]); }
+  }
+  // Tamaño de la sesión después de un resumen: el medido, si ya hay tope y resúmenes suficientes; si no, un supuesto
+  const TRAS = resumida.size >= 5 ? med([...resumida].map((r) => r.ctx)) : BASE + 25000;
   const RESUMEN = 6000, HORA = 36e5; // tokens de salida de un resumen; caducidad de la caché
-  const coste = (CAP) => {
+  const coste = (limite) => {
     let c = 0, n = 0, calls = 0;
     for (const v of ses) {
+      const suyo = actual(v[0].model), CAP = Math.min(limite, suyo);
       const precio = (ctx) => { const p = priceOf(v[0].model, ctx); return { r: p.r / 1e6, W: (p.i * 2) / 1e6, O: p.o / 1e6 }; };
       const tras = precio(TRAS);
       let s = CAP === Infinity || v[0].ctx <= CAP ? v[0].ctx : TRAS;
       for (let k = 0; k < v.length; k++) {
         const frio = k > 0 && v[k].t - v[k - 1].t > HORA;
         if (CAP === Infinity) s = v[k].ctx;
-        else if (k > 0) { const x = v[k].ctx - v[k - 1].ctx; if (x > 0) s += Math.min(x, 1e5); else s = Math.min(s, v[k].ctx); }
+        else if (resumida.has(v[k])) {
+          // Con el tope actual ese resumen se paga; con uno menor no llega a hacer falta, porque se resume antes
+          if (CAP === suyo) { const a = precio(s); c += s * a.r + RESUMEN * a.O + Math.max(0, v[k].ctx - COMUN) * tras.W; s = v[k].ctx; n++; }
+        } else if (k > 0) { const x = v[k].ctx - v[k - 1].ctx; if (x > 0) s += Math.min(x, 1e5); else s = Math.min(s, v[k].ctx); }
         const { r, W, O } = precio(s);
         if (s > CAP) { c += s * (frio ? W : r) + RESUMEN * O + (TRAS - COMUN) * tras.W; s = TRAS; n++; c += s * tras.r; }
         else c += s * (frio ? W : r);
@@ -205,12 +228,21 @@ for (const [k, v] of [...wk].sort()) console.log(`semana del ${k}: ${sum(v, (r) 
     }
     return { c, n, calls };
   };
-  const sinTope = coste(Infinity);
+  const ahora = coste(Infinity); // con lo que hay puesto hoy
   const filas = [15e4, 2e5, 25e4, 3e5, 35e4, 4e5, 5e5]
-    .filter((CAP) => CAP > TRAS + 3e4)
-    .map((CAP) => { const x = coste(CAP); return { CAP, ...x, ahorro: T ? (100 * (sinTope.c - x.c)) / T : 0 }; });
+    .filter((CAP) => CAP > TRAS + 3e4 && CAP < techo)
+    .map((CAP) => { const x = coste(CAP); return { CAP, ...x, ahorro: T ? (100 * (ahora.c - x.c)) / T : 0 }; });
   console.log(`\n===== AJUSTE (${DAYS} días) =====`);
   console.log(`Arranque de sesión: ${fmt(BASE)} (ya en caché ${fmt(COMUN)}) | llamadas de la sesión principal: ${main.length}`);
+  if (puestos.variable !== null) console.log(`Tope ya puesto: ${fmt(puestos.variable)} en todos los modelos, por la variable CLAUDE_CODE_AUTO_COMPACT_WINDOW`);
+  else {
+    if (puestos.general !== null) console.log(`Tope ya puesto: ${fmt(puestos.general)}, el general de settings.json`);
+    for (const [m, x] of puestos.modelos) console.log(`Tope ya puesto para ${m}: ${x === 'auto' ? '«auto», o sea, lo elige Claude Code' : fmt(x)}; guardado con /autocompact, manda sobre el general`);
+  }
+  if (yaHayTope) {
+    if (ahora.n) console.log(`Con lo que hay puesto, la sesión se resume cada ${Math.round(ahora.calls / ahora.n)} llamadas${resumida.size >= 5 ? ` y se queda en ${fmt(TRAS)}` : ''}`);
+    console.log(filas.length ? 'El ahorro de abajo es lo que se ganaría de más con cada tope, no lo que ya ahorra el que hay:' : 'No hay topes menores que probar: el que hay ya es de los más bajos que tienen sentido con estas sesiones.');
+  }
   for (const x of filas) console.log(`Tope ${fmt(x.CAP).padStart(5)}: ahorro ${x.ahorro.toFixed(1).padStart(5)} % del total | se resume cada ${x.n ? Math.round(x.calls / x.n) : '-'} llamadas`);
   const mejor = Math.max(0, ...filas.map((x) => x.ahorro));
   const elegido = mejor >= 3 ? filas.filter((x) => x.ahorro >= mejor - 1.5).at(-1) : null;
@@ -221,9 +253,11 @@ for (const [k, v] of [...wk].sort()) console.log(`semana del ${k}: ${sum(v, (r) 
     ahorroTope: elegido ? +elegido.ahorro.toFixed(1) : 0,
     subagentes: ahorroSub >= 2.5 ? 'sonnet' : null,
     ahorroSubagentes: ahorroSub >= 2.5 ? ahorroSub : 0,
+    yaHayTope,
     pocosDatos: main.length < 300,
   };
-  console.log(elegido ? `Tope recomendado: ${fmt(elegido.CAP)} (el mayor que queda a menos de 1,5 puntos del mejor, para interrumpir menos)` : 'Tope: no compensa ponerlo; las sesiones ya son ligeras');
+  if (yaHayTope && !elegido) console.log(`Tope: ya hay uno puesto y conviene dejarlo como está. ${filas.length ? 'Bajarlo no compensa, y eso' : 'Eso'} no quiere decir que sobre: las sesiones se resumen al llegar a él, y aquí no se ve lo que gastarían si no estuviera.`);
+  else console.log(elegido ? `Tope recomendado: ${Number.isFinite(techo) ? 'bajar el que hay a ' : ''}${fmt(elegido.CAP)} (el mayor que queda a menos de 1,5 puntos del mejor, para interrumpir menos)` : 'Tope: no compensa ponerlo; las sesiones ya son ligeras');
   console.log(rec.subagentes ? `Subagentes: en Sonnet ahorrarían como mucho un ${rec.ahorroSubagentes} % (hoy pesan ${pct(sub.peso, T).trim()} en Opus o Fable)` : 'Subagentes: no hace falta cambiarlos');
   if (rec.subagentes) console.log('Qué supone esa cifra: que Sonnet haría lo mismo con los mismos tokens, y que solo cambian los subagentes a los que nadie les ha fijado modelo.');
   if (rec.pocosDatos) console.log('Pocos datos: con menos de 300 llamadas la recomendación vale poco.');
